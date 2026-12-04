@@ -363,8 +363,11 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      // 登录域名必须与 OTM 一致：www.onelap.cn 签发的 token 已不被
+      // /api/otm/* 接受（403 Authorization fail!）。详见 OneLapClient.loginBaseUrl。
       final oneLap = OneLapClient(
         baseUrl: 'https://www.onelap.cn',
+        loginBaseUrl: 'https://otm.onelap.cn',
         username: username,
         password: password,
       );

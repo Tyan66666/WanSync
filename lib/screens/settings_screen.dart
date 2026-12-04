@@ -210,12 +210,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final ValidateOneLapLoginCallback validator =
           widget.validateOneLapLogin ??
           (String username, String password) {
+            // 走和同步同一个客户端配置，避免"登录验证通过、同步却 403"。
             final client = OneLapClient(
               baseUrl: 'https://www.onelap.cn',
+              loginBaseUrl: 'https://otm.onelap.cn',
               username: username,
               password: password,
             );
-            return client.login();
+            return client.verifyLogin();
           };
       await validator(effectiveUsername, effectivePassword);
     } catch (e) {

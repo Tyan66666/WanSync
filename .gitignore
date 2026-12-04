@@ -52,3 +52,7 @@ android/app/upload-keystore.jks
 
 # Test data
 fit.zip
+
+# 本地凭据（diagnostic probe 用），绝不提交
+.onelap_creds.json
+tool/.onelap_creds.json
