@@ -111,6 +111,81 @@ void main() {
   });
 
   group('OneLapClient.login', () {
+    // 回归测试：2026-12 起 www.onelap.cn 签发的 token 无法访问 /api/otm/*，
+    // 必须向 otm 域登录。这条用例锁住"登录 URL 由 loginBaseUrl 决定"，
+    // 防止以后又被改回写死 www 域。
+    test('logs in against loginBaseUrl instead of baseUrl', () async {
+      final List<String> requestedUrls = <String>[];
+
+      final Dio dio = Dio();
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        final String url = options.uri.toString();
+        requestedUrls.add(url);
+        if (url == 'https://otm.onelap.cn/api/login') {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'code': 200,
+              'data': {
+                'token': 'otm-token-999',
+                'refresh_token': 'otm-refresh-999',
+              },
+            }),
+            200,
+            headers: <String, List<String>>{
+              Headers.contentTypeHeader: <String>['application/json'],
+            },
+          );
+        }
+        return ResponseBody.fromString('not found', HttpStatus.notFound);
+      });
+
+      final OneLapClient client = OneLapClient(
+        baseUrl: 'https://www.onelap.cn',
+        loginBaseUrl: 'https://otm.onelap.cn',
+        username: 'unused',
+        password: 'unused',
+        dio: dio,
+      );
+
+      await client.login();
+
+      expect(requestedUrls, <String>['https://otm.onelap.cn/api/login']);
+    });
+
+    test('falls back to baseUrl when loginBaseUrl is omitted', () async {
+      final List<String> requestedUrls = <String>[];
+
+      final Dio dio = Dio();
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        final String url = options.uri.toString();
+        requestedUrls.add(url);
+        if (url == 'http://example.com/api/login') {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'code': 200,
+              'data': {'token': 'token-1', 'refresh_token': 'refresh-1'},
+            }),
+            200,
+            headers: <String, List<String>>{
+              Headers.contentTypeHeader: <String>['application/json'],
+            },
+          );
+        }
+        return ResponseBody.fromString('not found', HttpStatus.notFound);
+      });
+
+      final OneLapClient client = OneLapClient(
+        baseUrl: 'http://example.com',
+        username: 'unused',
+        password: 'unused',
+        dio: dio,
+      );
+
+      await client.login();
+
+      expect(requestedUrls, <String>['http://example.com/api/login']);
+    });
+
     test(
       'caches token and refresh token for subsequent authenticated requests',
       () async {

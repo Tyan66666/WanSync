@@ -97,7 +97,23 @@ class OneLapClient {
   /// 翻页次数上限，防止服务端分页信息异常时死循环。
   static const int _maxPages = 10;
 
+  /// 登录 / 刷新 token 用的域名。
+  ///
+  /// 实测（2026-12-04）：`www.onelap.cn/api/login` 与 `otm.onelap.cn/api/login`
+  /// 现在签发两套互不兼容的 token —— www 给的是 48 小时有效的两段式
+  /// `{iss,nbf,exp,mobile,nickname}.<签名>`，OTM 只认 otm/u 域签发的
+  /// 三段式 JWT（payload 里带 `key: district`，30 天有效）。
+  /// 用 www 的 token 打 `/api/otm/*` 一律 403 `Authorization fail!`，
+  /// 所以同步场景下必须显式传 `loginBaseUrl: 'https://otm.onelap.cn'`
+  /// 与 [otmBaseUrl] 保持一致；不传时沿用 [baseUrl]（保持旧行为）。
+  final String loginBaseUrl;
+
+  /// 把相对文件路径（如 `geo/2026.../x.fit`）拼成可直接下载的 URL 的域名。
+  ///
+  /// 注意它和 [loginBaseUrl] 是两件事：OTM 域下的 `/geo/...` 会落到单页应用
+  /// 路由、返回 HTML 首页而不是文件，所以直链拼装仍要走原来的 www/u 域。
   final String baseUrl;
+
   final String username;
   final String password;
   final List<String> geoFallbackBaseUrls;
@@ -115,6 +131,7 @@ class OneLapClient {
 
   OneLapClient({
     required this.baseUrl,
+    String? loginBaseUrl,
     required this.username,
     required this.password,
     this.geoFallbackBaseUrls = const <String>[
@@ -123,7 +140,7 @@ class OneLapClient {
     ],
     this.otmBaseUrl = 'https://otm.onelap.cn',
     Dio? dio,
-  }) {
+  }) : loginBaseUrl = loginBaseUrl ?? baseUrl {
     final cookieJar = CookieJar();
     _dio =
         dio ??
@@ -138,7 +155,7 @@ class OneLapClient {
 
   Future<void> login() async {
     final response = await _dio.post(
-      '$baseUrl/api/login',
+      '$loginBaseUrl/api/login',
       data: FormData.fromMap({'account': username, 'password': _passwordHash}),
     );
     final dynamic payload = response.data;
@@ -151,6 +168,30 @@ class OneLapClient {
   }
 
   String get _passwordHash => md5.convert(utf8.encode(password)).toString();
+
+  /// 登录，并确认拿到的 token 真的能访问 OTM。
+  ///
+  /// 2026-12 起 www 域签发的 token 无法访问 `/api/otm/*`，而那时设置页
+  /// 只调 [login]，于是出现"登录验证通过、一同步就 403"的自相矛盾。
+  /// 设置页应改用本方法，让校验结果和同步时的真实可用性一致。
+  Future<void> verifyLogin() async {
+    await login();
+    // `userinfo` 是最轻的鉴权探针：鉴权失败时它返回 HTTP 200 + body code 403。
+    final Response<dynamic> response = await _dio.get<dynamic>(
+      '$otmBaseUrl/api/userinfo',
+      options: Options(
+        headers: <String, String>{'Authorization': _token ?? ''},
+      ),
+    );
+    final dynamic payload = response.data;
+    if (payload is Map<String, dynamic> && payload['code'] == 200) {
+      return;
+    }
+    throw Exception(
+      'OneLap 登录成功，但账号无法访问同步接口'
+      '（${payload is Map ? payload['error'] ?? payload['msg'] : '未知响应'}）',
+    );
+  }
 
   Future<List<OneLapActivity>> listFitActivities({
     required DateTime since,
@@ -652,6 +693,39 @@ class OneLapClient {
     return filename;
   }
 
+  /// 判断下载内容是不是服务端返回的错误页 / HTML，而不是骑行文件。
+  ///
+  /// 只认 HTML / JSON 这类明确形态，不做严格 FIT 魔数校验——兜底路径历史上
+  /// 还处理过 `.st` 等源格式，严格校验会把它们当成失败。
+  Future<bool> _isLikelyErrorPayload(File file) async {
+    try {
+      final raf = await file.open(mode: FileMode.read);
+      final List<int> head;
+      try {
+        final int length = await raf.length();
+        if (length == 0) return true;
+        final Uint8List buffer = Uint8List(length < 64 ? length : 64);
+        await raf.readInto(buffer);
+        head = buffer;
+      } finally {
+        await raf.close();
+      }
+
+      final String text = latin1
+          .decode(head, allowInvalid: true)
+          .trimLeft()
+          .toLowerCase();
+      return text.startsWith('<!doctype') ||
+          text.startsWith('<html') ||
+          text.startsWith('<?xml') ||
+          text.startsWith('<body') ||
+          text.startsWith('{') ||
+          text.startsWith('[');
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<bool> _isValidFitContent(File file) async {
     try {
       final raf = await file.open(mode: FileMode.read);
@@ -708,6 +782,17 @@ class OneLapClient {
     );
     try {
       bool downloaded = false;
+
+      // 下载顺序：recordId -> 直链候选 -> fileKey(OTM) 兜底。
+      //
+      // 2026-12-04 实测结论（5/5 条记录）：
+      //   * `fit_content/{recordId}`       -> HTTP 500「文件处理失败」
+      //   * `durl` (fits.rfsvr.net/...)    -> HTTP 404
+      //   * `geo/...` 直链                  -> HTTP 200 但内容是单页应用 HTML
+      //   * `fit_content/{base64(fileKey)}` -> HTTP 200 真 FIT  ← 唯一可用
+      //
+      // 因此最后那一步（下面的 OTM 兜底）才是当前真正生效的路径，
+      // recordId 与直链这两步保留，是为了兼容服务端恢复到旧行为的情况。
       final String? recordId = activity?.recordId?.trim();
       if (recordId != null && recordId.isNotEmpty) {
         try {
@@ -738,8 +823,19 @@ class OneLapClient {
               downloaded = true;
               break;
             }
+            // 200 但不是 FIT：实测 `geo/...` 直链会返回单页应用的 HTML 首页。
+            // 这不是网络错误，但同样不能当作成功，继续试下一个候选地址。
             if (await tempPath.exists()) {
               await tempPath.delete().catchError((_) => tempPath);
+            }
+            // 只有"还有下一个候选"或"后面有 OTM 兜底"时才继续；
+            // 否则全部候选都返回非 FIT 内容，最终要报错而不是静默成功。
+            if (i == downloadUrls.length - 1 && activity == null) {
+              throw DioException(
+                requestOptions: RequestOptions(path: downloadUrl),
+                response: null,
+                message: '下载内容不是 FIT 文件',
+              );
             }
           } on DioException catch (e) {
             lastError = e;
@@ -756,8 +852,16 @@ class OneLapClient {
         }
       }
 
+      // 当前唯一稳定可用的路径：`fit_content/{base64(fileKey)}`。
       if (!downloaded && activity != null) {
         await _downloadViaOtmFallback(activity, tempPath);
+        // 服务端偶尔会用 200 返回错误页 / HTML（实测 `geo/...` 直链就是这样）。
+        // 这里只挡"明确的非 FIT 内容"，不用严格魔数校验兜底：
+        // 历史上还有 `.st` 之类的源格式，严格校验会把它们误杀。
+        if (await _isLikelyErrorPayload(tempPath)) {
+          await tempPath.delete().catchError((_) => tempPath);
+          throw Exception('OneLap 返回的内容不是 FIT 文件');
+        }
         downloaded = true;
         lastError = null;
       }
@@ -1013,7 +1117,7 @@ class OneLapClient {
 
     try {
       final Response<dynamic> response = await _dio.post(
-        '$baseUrl/api/token',
+        '$loginBaseUrl/api/token',
         data: <String, String>{
           'token': refreshToken,
           'from': 'web',
